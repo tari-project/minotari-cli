@@ -174,12 +174,11 @@ pub async fn rollback_account_to_height(
         tx.commit()?;
 
         for (claim_public_key, commitment) in info.invalidated_burn_proof_files {
-            if let Err(error) = std::fs::remove_file(crate::transactions::burn::proof_files::proof_file_path(
+            if let Err(error) = crate::transactions::burn::proof_files::remove_proof_file_sync(
                 &burn_proofs_dir,
                 &claim_public_key,
                 &commitment,
-            )) && error.kind() != std::io::ErrorKind::NotFound
-            {
+            ) {
                 warn!(error:% = error; "Could not remove invalidated burn proof file");
             }
         }
@@ -596,5 +595,39 @@ mod tests {
             .expect("the scan stops once cancelled")
             .expect("task joins")
             .expect("a cancelled scan ends cleanly");
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_delete_files_outside_burn_proofs_dir_on_malformed_claim_key() {
+        let setup = setup().await;
+        let pool = init_db(setup.config.database_path.clone()).unwrap();
+        let conn = pool.get().unwrap();
+        let account_id = get_account_by_name(&conn, "default").unwrap().unwrap().id;
+        let commitment = vec![7u8; 32];
+        conn.execute(
+            "INSERT INTO burn_proofs (account_id, output_hash, commitment, claim_public_key, \
+             ownership_proof_nonce, ownership_proof_sig, kernel_excess, kernel_excess_nonce, kernel_excess_sig, \
+             sender_offset_public_key, encrypted_data, value, status, mined_height) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?5, ?5, ?5, ?5, 1000, 'complete', 10)",
+            rusqlite::params![account_id, vec![8u8; 32], &commitment, "../outside", vec![0u8; 32]],
+        )
+        .unwrap();
+        drop(conn);
+
+        let dir = setup.config.effective_burn_proofs_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir
+            .parent()
+            .expect("parent dir")
+            .join(format!("outside-{}.json", hex::encode(&commitment)));
+        std::fs::write(&outside, "keep me").unwrap();
+
+        rollback_account_to_height(setup.config.database_path.clone(), PASSWORD, "default", 10, None, dir)
+            .await
+            .expect("rollback succeeds");
+        assert!(
+            outside.exists(),
+            "rollback must not delete files outside burn_proofs_dir"
+        );
     }
 }

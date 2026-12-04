@@ -125,7 +125,7 @@ pub fn decrypt_data<S: AsRef<[u8]>>(
 /// Decodes a hex string into a [`CompressedPublicKey`].
 pub fn parse_public_key_hex(s: &str) -> Result<CompressedPublicKey, anyhow::Error> {
     let bytes = hex::decode(s).map_err(|e| anyhow!("Invalid public key hex: {}", e))?;
-    CompressedPublicKey::from_canonical_bytes(&bytes).map_err(|e| anyhow!("Invalid public key: {}", e))
+    CompressedPublicKey::from_canonical_bytes_validated(&bytes).map_err(|e| anyhow!("Invalid public key: {}", e))
 }
 
 /// Decodes a hex string into a [`CompressedPublicKey`] that has to be a real,
@@ -260,5 +260,18 @@ mod tests {
         let long = encrypt_data(b"data", &"z".repeat(200)).unwrap();
         assert_eq!(decrypt_data(&long, &"z".repeat(200)).unwrap().as_slice(), b"data");
         assert!(decrypt_data(&long, &"z".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn off_curve_32_byte_encodings_are_refused_as_public_keys() {
+        let off_curve = "ff".repeat(32);
+        assert!(
+            parse_public_key_hex(&off_curve).is_err(),
+            "off-curve 32-byte encoding must not parse as a valid public key"
+        );
+        assert!(
+            parse_claimable_public_key_hex(&off_curve).is_err(),
+            "off-curve 32-byte encoding must not parse as a claimable public key"
+        );
     }
 }
