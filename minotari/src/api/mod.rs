@@ -713,4 +713,34 @@ mod tests {
         assert!(response.get("send_all").is_none(), "{response}");
         assert!(response.get("tx_id").is_some(), "{response}");
     }
+
+    #[tokio::test]
+    async fn burn_with_off_curve_claim_public_key_is_bad_request_and_locks_no_utxos() {
+        let (router, dir) = funded_router(&[1_000_000]);
+        let body = serde_json::json!({
+            "amount": 10_000,
+            "claim_public_key": "ff".repeat(32),
+        });
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/accounts/default/burn")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let pool = crate::db::init_db(dir.path().join("wallet.db")).unwrap();
+        let conn = pool.get().unwrap();
+        let locked: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outputs WHERE status = 'LOCKED'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(locked, 0, "rejected burn request must not lock UTXOs");
+    }
 }
