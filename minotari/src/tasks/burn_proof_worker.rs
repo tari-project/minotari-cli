@@ -12,7 +12,11 @@
 //! 4. Write a temporary file in `burn_proofs_dir`
 //! 5. Accept the proof in the DB, then atomically publish the final claim file
 
-use std::{io::ErrorKind, path::PathBuf, time::Duration};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use log::{error, info, trace, warn};
 use reqwest::StatusCode;
@@ -33,7 +37,7 @@ use crate::{
         remember_pending_burn_proof_height, reset_completed_burn_proof_for_missing_file,
     },
     http::{HttpError, WalletHttpClient},
-    transactions::burn::proof_files::{proof_file_path, remove_proof_file},
+    transactions::burn::proof_files::{checked_proof_file_path, remove_proof_file},
     utils::network::ensure_global_network,
 };
 
@@ -100,7 +104,14 @@ impl BurnProofWorker {
             get_completed_burn_proof_files(&conn)?
         };
         for (id, claim_public_key, commitment) in completed {
-            let path = proof_file_path(&self.burn_proofs_dir, &claim_public_key, &commitment);
+            let path = match checked_proof_file_path(&self.burn_proofs_dir, &claim_public_key, &commitment) {
+                Ok(path) => path,
+                Err(error) => {
+                    warn!(target: LOG_TARGET, burn_proof_id = id, error:% = error;
+                        "Completed burn proof record has an invalid file identifier");
+                    continue;
+                },
+            };
             match fs::metadata(&path).await {
                 Ok(metadata) if metadata.is_file() => continue,
                 Ok(_) => {},
@@ -177,11 +188,14 @@ impl BurnProofWorker {
         };
         let output_proof = self.client.get_burn_output_proof(&proof.commitment).await?.proof;
 
-        check_output_proof(&proof.output_hash, &output_proof)?;
+        check_output_proof(&proof.output_hash, &proof.commitment, &output_proof)?;
 
-        {
+        let remembered = {
             let conn = self.db_pool.get()?;
-            remember_pending_burn_proof_height(&conn, proof.id, output_proof.block_height)?;
+            remember_pending_burn_proof_height(&conn, proof.id, output_proof.block_height, reorg_generation)?
+        };
+        if !remembered {
+            return Ok(());
         }
 
         // Read the tip after the proof: a cached height from an earlier proof
@@ -278,7 +292,7 @@ impl BurnProofWorker {
             return Ok(());
         }
 
-        let final_path = proof_file_path(&self.burn_proofs_dir, &proof.claim_public_key, &proof.commitment);
+        let final_path = checked_proof_file_path(&self.burn_proofs_dir, &proof.claim_public_key, &proof.commitment)?;
         if let Err(error) = fs::rename(&temporary_path, &final_path).await {
             let conn = self.db_pool.get()?;
             reset_completed_burn_proof_for_missing_file(&conn, proof.id)?;
@@ -348,9 +362,13 @@ fn is_pruned_block_error(err: &anyhow::Error) -> bool {
     )
 }
 
-/// Checks that the proof is for the expected burn output. The claim verifier checks the proof against the block
-/// header, but a proof for another output is useless, so reject it here.
-fn check_output_proof(expected_output_hash: &FixedHash, output_proof: &BurnOutputProof) -> Result<(), anyhow::Error> {
+/// Checks that the proof is for the expected burn output and commitment. The claim verifier checks the proof against
+/// the block header, but a proof for another output or commitment is useless, so reject it here.
+fn check_output_proof(
+    expected_output_hash: &FixedHash,
+    expected_commitment: &[u8],
+    output_proof: &BurnOutputProof,
+) -> Result<(), anyhow::Error> {
     let proof_output_hash = output_proof.output.hash()?;
     if proof_output_hash != *expected_output_hash {
         trace!(
@@ -363,6 +381,11 @@ fn check_output_proof(expected_output_hash: &FixedHash, output_proof: &BurnOutpu
             "Base node returned a burn output proof for a different output"
         ));
     }
+    if output_proof.output.commitment.as_bytes() != expected_commitment {
+        return Err(anyhow::anyhow!(
+            "Base node returned a burn output proof whose commitment does not match the recorded burn commitment"
+        ));
+    }
     Ok(())
 }
 
@@ -371,13 +394,20 @@ fn assemble_complete_proof(
     output_proof: BurnOutputProof,
     mined_in_epoch: u64,
 ) -> Result<CompleteClaimBurnProof, anyhow::Error> {
-    let nonce = CompressedPublicKey::from_canonical_bytes(&proof.ownership_proof_nonce)
+    let value = u64::try_from(proof.value)
+        .map_err(|_| anyhow::anyhow!("Invalid burn proof value {}: must be non-negative", proof.value))?;
+    let nonce = CompressedPublicKey::from_canonical_bytes_validated(&proof.ownership_proof_nonce)
         .map_err(|e| anyhow::anyhow!("Invalid ownership_proof_nonce: {}", e))?;
     let sig_scalar = PrivateKey::from_canonical_bytes(&proof.ownership_proof_sig)
         .map_err(|e| anyhow::anyhow!("Invalid ownership_proof_sig: {}", e))?;
     let ownership_proof = CompressedRistrettoSchnorr::new(nonce, sig_scalar);
 
-    let burn_public_key = CompressedPublicKey::from_canonical_bytes(
+    if proof.claim_public_key.len() != 64 || !proof.claim_public_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow::anyhow!(
+            "Invalid claim_public_key hex: expected 64 ASCII hex characters"
+        ));
+    }
+    let burn_public_key = CompressedPublicKey::from_canonical_bytes_validated(
         &hex::decode(&proof.claim_public_key).map_err(|e| anyhow::anyhow!("Invalid claim_public_key hex: {}", e))?,
     )
     .map_err(|e| anyhow::anyhow!("Invalid claim_public_key: {}", e))?;
@@ -387,7 +417,7 @@ fn assemble_complete_proof(
             burn_public_key,
             ownership_proof,
             output_proof,
-            value: proof.value as u64,
+            value,
         },
         encrypted_data: proof.encrypted_data.clone(),
         mined_in_epoch,
@@ -395,14 +425,14 @@ fn assemble_complete_proof(
 }
 
 async fn write_proof_temp_file(
-    burn_proofs_dir: &PathBuf,
+    burn_proofs_dir: &Path,
     claim_public_key_hex: &str,
     commitment: &[u8],
     proof: &CompleteClaimBurnProof,
 ) -> Result<PathBuf, anyhow::Error> {
+    let final_path = checked_proof_file_path(burn_proofs_dir, claim_public_key_hex, commitment)?;
     fs::create_dir_all(burn_proofs_dir).await?;
 
-    let final_path = proof_file_path(burn_proofs_dir, claim_public_key_hex, commitment);
     let path = final_path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
 
     let json = serde_json::to_vec_pretty(proof)?;
@@ -530,18 +560,27 @@ mod tests {
         let output_proof = make_test_output_proof();
         let expected = output_proof.output.hash().unwrap();
 
-        assert!(check_output_proof(&expected, &output_proof).is_ok());
+        assert!(check_output_proof(&expected, &[0u8; 32], &output_proof).is_ok());
     }
 
     #[test]
     fn test_check_output_proof_rejects_other_output() {
         let output_proof = make_test_output_proof();
 
-        let err = check_output_proof(&FixedHash::from([1u8; 32]), &output_proof).unwrap_err();
+        let err = check_output_proof(&FixedHash::from([1u8; 32]), &[0u8; 32], &output_proof).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Base node returned a burn output proof for a different output"
         );
+    }
+
+    #[test]
+    fn test_check_output_proof_rejects_mismatched_commitment() {
+        let output_proof = make_test_output_proof();
+        let expected = output_proof.output.hash().unwrap();
+
+        let err = check_output_proof(&expected, &[1u8; 32], &output_proof).unwrap_err();
+        assert!(err.to_string().contains("commitment"), "got: {err}");
     }
 
     #[test]
@@ -594,16 +633,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let proof = make_test_db_proof();
         let complete = assemble_complete_proof(&proof, make_test_output_proof(), 3).unwrap();
-        let final_path = proof_file_path(dir.path(), &proof.claim_public_key, &proof.commitment);
+        let final_path = checked_proof_file_path(dir.path(), &proof.claim_public_key, &proof.commitment).unwrap();
 
-        let temporary = write_proof_temp_file(
-            &dir.path().to_path_buf(),
-            &proof.claim_public_key,
-            &proof.commitment,
-            &complete,
-        )
-        .await
-        .unwrap();
+        let temporary = write_proof_temp_file(dir.path(), &proof.claim_public_key, &proof.commitment, &complete)
+            .await
+            .unwrap();
         assert!(!final_path.exists(), "watchers must not see the final name yet");
         assert_eq!(
             temporary.extension().and_then(|extension| extension.to_str()),
@@ -630,5 +664,79 @@ mod tests {
             3,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_assemble_complete_proof_rejects_off_curve_points_and_negative_value() {
+        let mut bad_nonce = make_test_db_proof();
+        bad_nonce.ownership_proof_nonce = vec![0xFF; 32];
+        assert!(
+            assemble_complete_proof(&bad_nonce, make_test_output_proof(), 0).is_err(),
+            "off-curve ownership_proof_nonce must be rejected"
+        );
+
+        let mut bad_claim_key = make_test_db_proof();
+        bad_claim_key.claim_public_key = "ff".repeat(32);
+        assert!(
+            assemble_complete_proof(&bad_claim_key, make_test_output_proof(), 0).is_err(),
+            "off-curve claim_public_key must be rejected"
+        );
+
+        let mut negative_value = make_test_db_proof();
+        negative_value.value = -1;
+        assert!(
+            assemble_complete_proof(&negative_value, make_test_output_proof(), 0).is_err(),
+            "negative DB value must not wrap to u64::MAX"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_pending_proofs_does_not_delete_outside_files_on_malformed_row() {
+        use tari_common_types::seeds::cipher_seed::CipherSeed;
+        use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+
+        let outer = tempfile::tempdir().expect("temp dir");
+        let burn_proofs_dir = outer.path().join("burn_proofs");
+        fs::create_dir_all(&burn_proofs_dir).await.unwrap();
+
+        let pool = crate::db::init_db(outer.path().join("wallet.db")).expect("init db");
+        {
+            let conn = pool.get().expect("conn");
+            let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+            crate::db::create_account(&conn, "default", &wallet, "password").unwrap();
+            let account_id = crate::db::get_account_by_name(&conn, "default").unwrap().unwrap().id;
+            conn.execute(
+                "INSERT INTO burn_proofs (account_id, output_hash, commitment, claim_public_key, \
+                 ownership_proof_nonce, ownership_proof_sig, kernel_excess, kernel_excess_nonce, kernel_excess_sig, \
+                 sender_offset_public_key, encrypted_data, value, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?5, ?5, ?5, ?5, 1000, 'pending_merkle')",
+                rusqlite::params![
+                    account_id,
+                    vec![3u8; 32],
+                    vec![4u8; 32],
+                    "../outside_victim",
+                    vec![0u8; 32]
+                ],
+            )
+            .unwrap();
+        }
+
+        let outside_victim = outer.path().join(format!("outside_victim-{}.json", "04".repeat(32)));
+        fs::write(&outside_victim, "do not delete").await.unwrap();
+
+        let worker = BurnProofWorker::new(
+            pool,
+            WalletHttpClient::new("http://127.0.0.1:1".parse().expect("url")).expect("client"),
+            burn_proofs_dir,
+            Network::get_current(),
+            3,
+        )
+        .expect("worker");
+
+        worker.process_pending_proofs().await.expect("cycle finishes");
+        assert!(
+            outside_victim.exists(),
+            "worker must never delete files outside burn_proofs_dir for malformed DB rows"
+        );
     }
 }
