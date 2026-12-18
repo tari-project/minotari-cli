@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use reqwest::Client;
@@ -36,18 +36,29 @@ const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_BACKOFF_EXPONENT: u32 = 5;
 pub const MAX_BACKOFF_SECONDS: u64 = 60;
 
-/// Largest response body the scanner will read, after decompression.
-///
-/// The client asks for `gzip`, so reqwest inflates the body transparently and the
-/// `Content-Length` the server advertises says nothing about how much memory the
-/// response will actually take. A few hundred KiB of gzip expands to gigabytes, and
-/// `response.json()` / `response.text()` will happily buffer all of it until the
-/// process is killed. Bodies are therefore read chunk by chunk — post-decompression
-/// — and abandoned once they cross this line.
-///
-/// 256 MiB is far above any legitimate reply: a `sync_utxos_by_block` page is capped
-/// at 50 blocks and the node chunks large blocks itself.
-const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+// Response caps count bytes after decompression. The client asks for `gzip`, so reqwest
+// inflates the body transparently and the advertised `Content-Length` says nothing about the
+// memory a reply takes: a few hundred KiB of gzip expands to gigabytes. Bodies are therefore read
+// chunk by chunk, post-decompression, and abandoned once they cross the endpoint's cap.
+
+/// `/get_tip_info`: chain metadata, a few hundred bytes.
+const MAX_TIP_INFO_RESPONSE_BYTES: usize = 64 * 1024;
+/// `/get_header_by_height`: up to 64 KiB of `pow_data`, about 128 KiB as hex, plus the other fields.
+const MAX_HEADER_RESPONSE_BYTES: usize = 256 * 1024;
+/// `/sync_utxos_by_block`: minimal UTXO info for up to `limit` blocks (node maximum 2000); a lower
+/// cap risks stalling a scan of dense blocks. A scan holds at most about
+/// `2 * SCAN_CHANNEL_CAPACITY + 3` pages at once (both channels full, one page held by each task,
+/// one being read), and a parsed page can take several times its JSON size.
+const MAX_SYNC_UTXOS_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+/// `/get_utxos_by_block`: the full outputs of one block, tens of MB at most. These run
+/// [`MAX_CONCURRENT_BLOCK_FETCHES`] at a time, so the cap stays well below the sync cap.
+const MAX_BLOCK_UTXOS_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Most `/get_utxos_by_block` requests in flight at once, bounding their response bytes to
+/// `MAX_CONCURRENT_BLOCK_FETCHES * MAX_BLOCK_UTXOS_RESPONSE_BYTES`; the parsed outputs come on top.
+const MAX_CONCURRENT_BLOCK_FETCHES: usize = 4;
+/// Capacity of each scan pipeline channel. Kept small for backpressure: the downloader waits for
+/// processing, and processing for the consumer, so only a few pages are in memory at a time.
+const SCAN_CHANNEL_CAPACITY: usize = 2;
 
 /// Number of pages the scanner will accept for a single starting header before it
 /// gives up on the peer.
@@ -61,12 +72,12 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 /// a peer that is not making progress.
 const MAX_PAGES_PER_HEADER: u64 = 10_000;
 
-/// Reads a response body, refusing to buffer more than [`MAX_RESPONSE_BYTES`].
+/// Reads a response body, refusing to buffer more than `max_bytes`.
 ///
 /// Bodies arrive already decompressed (the client negotiates `gzip`), so the cap is
 /// on the inflated size — which is the size that actually costs memory and the one an
 /// attacker controls independently of the bytes on the wire.
-async fn read_body_capped(response: reqwest::Response, what: &str) -> WalletResult<Vec<u8>> {
+async fn read_body_capped(response: reqwest::Response, max_bytes: usize, what: &str) -> WalletResult<Vec<u8>> {
     let mut response = response;
     let mut body = Vec::new();
 
@@ -79,10 +90,10 @@ async fn read_body_capped(response: reqwest::Response, what: &str) -> WalletResu
         })?;
         let Some(chunk) = chunk else { break };
 
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(WalletError::ScanningError(
                 crate::errors::ScanningError::blockchain_connection_failed(&format!(
-                    "{what} response body exceeds the {MAX_RESPONSE_BYTES} byte limit"
+                    "{what} response body exceeds the {max_bytes} byte limit"
                 )),
             ));
         }
@@ -90,15 +101,6 @@ async fn read_body_capped(response: reqwest::Response, what: &str) -> WalletResu
     }
 
     Ok(body)
-}
-
-/// Reads a response body under the size cap and decodes it as UTF-8, lossily.
-///
-/// Used for diagnostics (error bodies) and for the small JSON replies parsed with
-/// `serde_json::from_str`.
-async fn read_body_text_capped(response: reqwest::Response, what: &str) -> WalletResult<String> {
-    let bytes = read_body_capped(response, what).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Most bytes of an error response body read for logging.
@@ -118,6 +120,14 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
     }
     body.truncate(MAX_ERROR_BODY_BYTES);
     sanitize_node_text(&String::from_utf8_lossy(&body))
+}
+
+/// The start of a body the node sent, made safe to log. Only the first
+/// [`MAX_ERROR_BODY_BYTES`] are decoded, as at most [`MAX_NODE_TEXT_CHARS`] are kept.
+fn body_excerpt(body: &[u8]) -> String {
+    sanitize_node_text(&String::from_utf8_lossy(
+        body.get(..MAX_ERROR_BODY_BYTES).unwrap_or(body),
+    ))
 }
 
 /// Node-supplied text made safe to log: control characters are dropped, so the
@@ -323,7 +333,7 @@ where
             ));
         }
 
-        let body = read_body_capped(response, "sync_utxos_by_block").await?;
+        let body = read_body_capped(response, MAX_SYNC_UTXOS_RESPONSE_BYTES, "sync_utxos_by_block").await?;
         let sync_response_v1: SyncUtxosByBlockResponseV1 = serde_json::from_slice(&body).map_err(|e| {
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -360,12 +370,12 @@ where
             ));
         }
 
-        let body_text = read_body_text_capped(response, "get_utxos_by_block").await?;
-        let sync_response: GetUtxosByBlockResponse = serde_json::from_str(&body_text).map_err(|e| {
+        let body = read_body_capped(response, MAX_BLOCK_UTXOS_RESPONSE_BYTES, "get_utxos_by_block").await?;
+        let sync_response: GetUtxosByBlockResponse = serde_json::from_slice(&body).map_err(|e| {
             warn!(
                 "Failed to parse response body ({} bytes): {}",
-                body_text.len(),
-                sanitize_node_text(&body_text)
+                body.len(),
+                body_excerpt(&body)
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -550,6 +560,46 @@ where
         Ok((all_blocks, more_blocks))
     }
 
+    /// Fills in each block's wallet outputs from the block's full outputs, fetching at most
+    /// [`MAX_CONCURRENT_BLOCK_FETCHES`] blocks at a time. The first error drops the fetches still
+    /// in flight.
+    async fn complete_wallet_outputs(
+        &self,
+        results: Vec<(BlockScanResult, Vec<IncompleteScannedOutput>)>,
+    ) -> WalletResult<Vec<BlockScanResult>> {
+        stream::iter(results)
+            .map(|(mut block, wallet_outputs)| async move {
+                if wallet_outputs.is_empty() {
+                    return Ok(block);
+                }
+                let block_response = self.get_utxos_by_block(&block.block_hash.to_hex()).await?;
+                let by_hash: HashMap<FixedHash, &TransactionOutput> =
+                    block_response.outputs.iter().map(|o| (o.hash(), o)).collect();
+                for output in &wallet_outputs {
+                    if let Some(tx_output) = by_hash.get(&output.output_hash) {
+                        let tx_output = (*tx_output).clone();
+                        let output_hash = output.output_hash;
+                        let final_output_optional = output.to_wallet_output(
+                            tx_output,
+                            self.key_managers
+                                .iter()
+                                .find_map(|(id, km)| (*id == output.account_id).then_some(km))
+                                .expect("should exist"),
+                        )?;
+                        if let Some(final_output) = final_output_optional {
+                            block
+                                .wallet_outputs
+                                .push((output_hash, final_output, output.account_id))
+                        }
+                    }
+                }
+                Ok(block)
+            })
+            .buffer_unordered(MAX_CONCURRENT_BLOCK_FETCHES)
+            .try_collect()
+            .await
+    }
+
     pub fn update_scan_config(&mut self, config: &ScanConfig) -> WalletResult<()> {
         debug!(
             "String new scan, scanning from: {} to  {:?}",
@@ -583,13 +633,13 @@ where
             ));
         }
 
-        let body_text = read_body_text_capped(response, "get_tip_info").await?;
+        let body = read_body_capped(response, MAX_TIP_INFO_RESPONSE_BYTES, "get_tip_info").await?;
 
-        let tip_response: HttpTipInfoResponse = serde_json::from_str(&body_text).map_err(|e| {
+        let tip_response: HttpTipInfoResponse = serde_json::from_slice(&body).map_err(|e| {
             warn!(
                 "Failed to parse response body ({} bytes): {}",
-                body_text.len(),
-                sanitize_node_text(&body_text)
+                body.len(),
+                body_excerpt(&body)
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -630,13 +680,13 @@ where
             ));
         }
 
-        let body = read_body_text_capped(response, "get_header_by_height").await?;
+        let body = read_body_capped(response, MAX_HEADER_RESPONSE_BYTES, "get_header_by_height").await?;
 
-        let header_response: HttpBlockHeader = serde_json::from_str(&body).map_err(|e| {
+        let header_response: HttpBlockHeader = serde_json::from_slice(&body).map_err(|e| {
             warn!(
                 "Failed to parse response body ({} bytes): {}",
                 body.len(),
-                sanitize_node_text(&body)
+                body_excerpt(&body)
             );
             WalletError::ScanningError(crate::errors::ScanningError::blockchain_connection_failed(&format!(
                 "Failed to parse response: {e}"
@@ -671,8 +721,8 @@ where
             ));
         }
 
-        let (send_scan_result, mut rec_scan_result) = mpsc::channel(1000);
-        let (send_download, rec_download) = mpsc::channel(1000);
+        let (send_scan_result, mut rec_scan_result) = mpsc::channel(SCAN_CHANNEL_CAPACITY);
+        let (send_download, rec_download) = mpsc::channel(SCAN_CHANNEL_CAPACITY);
         self.update_scan_config(config)?;
         let mut download_scanner = self.clone();
         let scan_config = config.clone();
@@ -847,55 +897,18 @@ where
                     return;
                 }
                 let results = results.into_inner().expect("Lock should not be poisoned");
-                let network_results = results
-                    .into_iter()
-                    .map(|(mut block, wallet_outputs)| {
-                        let scanner = processing_scanner.clone();
-                        async move {
-                            if wallet_outputs.is_empty() {
-                                return Ok(block);
-                            }
-                            let block_response = scanner.get_utxos_by_block(&block.block_hash.to_hex()).await?;
-                            let by_hash: HashMap<FixedHash, &TransactionOutput> =
-                                block_response.outputs.iter().map(|o| (o.hash(), o)).collect();
-                            for output in &wallet_outputs {
-                                if let Some(tx_output) = by_hash.get(&output.output_hash) {
-                                    let tx_output = (*tx_output).clone();
-                                    let output_hash = output.output_hash;
-                                    let final_output_optional = output.to_wallet_output(
-                                        tx_output,
-                                        scanner
-                                            .key_managers
-                                            .iter()
-                                            .find_map(|(id, km)| (*id == output.account_id).then_some(km))
-                                            .expect("should exist"),
-                                    )?;
-                                    if let Some(final_output) = final_output_optional {
-                                        block
-                                            .wallet_outputs
-                                            .push((output_hash, final_output, output.account_id))
-                                    }
-                                }
-                            }
-                            Ok(block)
-                        }
-                    })
-                    .collect::<FuturesUnordered<_>>() // concurrent, not sequential
-                    .collect::<Vec<_>>();
+                let network_results = processing_scanner.complete_wallet_outputs(results);
                 let network_results = tokio::select! {
                     network_results = network_results => network_results,
                     () = send_download.closed() => return,
                 };
-                let mut final_results = Vec::new();
-                for r in network_results {
-                    match r {
-                        Ok(block_result) => final_results.push(block_result),
-                        Err(e) => {
-                            send_download.send(Err(e)).await.ok();
-                            return;
-                        },
-                    }
-                }
+                let mut final_results = match network_results {
+                    Ok(blocks) => blocks,
+                    Err(e) => {
+                        send_download.send(Err(e)).await.ok();
+                        return;
+                    },
+                };
 
                 final_results.sort_by_key(|a| a.height);
 
@@ -1034,11 +1047,132 @@ fn processing_pool(thread_count: usize) -> WalletResult<rayon::ThreadPool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tari_transaction_components::key_manager::KeyManager;
 
     #[test]
     fn one_processing_thread_gives_a_pool_of_one_thread() {
         let pool = processing_pool(1).expect("pool");
         assert_eq!(pool.current_num_threads(), 1);
+    }
+
+    fn test_scanner(server: &wiremock::MockServer) -> HttpBlockchainScanner<KeyManager> {
+        HttpBlockchainScanner {
+            client: Client::new(),
+            base_url: server.uri(),
+            timeout: Duration::from_secs(5),
+            key_managers: Vec::new(),
+            current_in_progress: InProgressScan::new_empty(),
+            thread_count: 1,
+            max_error_retries: 0,
+            error_backoff_base_secs: 0,
+        }
+    }
+
+    async fn serve(route: &str, body: String) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(route))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn the_capped_reader_accepts_a_body_at_the_cap_and_refuses_one_byte_more() {
+        let server = serve("/body", "x".repeat(1024)).await;
+        let url = format!("{}/body", server.uri());
+
+        let body = read_body_capped(reqwest::get(&url).await.unwrap(), 1024, "test")
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 1024);
+        let error = read_body_capped(reqwest::get(&url).await.unwrap(), 1023, "test")
+            .await
+            .expect_err("over the cap");
+        assert!(error.to_string().contains("byte limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_tip_reply_over_64_kib_is_refused() {
+        let server = serve("/get_tip_info", "x".repeat(64 * 1024 + 1)).await;
+        let error = test_scanner(&server)
+            .get_tip_info_http_call()
+            .await
+            .expect_err("over the cap");
+        assert!(error.to_string().contains("byte limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_header_reply_over_256_kib_is_refused_but_a_large_valid_header_is_read() {
+        let header = serde_json::json!({
+            "height": 5,
+            "hash": vec![7u8; 32],
+            "timestamp": 1_700_000_000,
+            "pow": { "pow_algo": 1, "pow_data": "ab".repeat(65_535) },
+        })
+        .to_string();
+        let server = serve("/get_header_by_height", header).await;
+        let read = test_scanner(&server).get_header_by_height_http_call(5).await.unwrap();
+        assert_eq!(read.expect("found").hash, FixedHash::from([7u8; 32]));
+
+        let server = serve("/get_header_by_height", "x".repeat(256 * 1024 + 1)).await;
+        let error = test_scanner(&server)
+            .get_header_by_height_http_call(5)
+            .await
+            .expect_err("over the cap");
+        assert!(error.to_string().contains("byte limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_scan_stops_downloading_while_its_results_are_not_read() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/get_tip_info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "best_block_height": 1_000_000,
+                    "best_block_hash": vec![1u8; 32],
+                    "accumulated_difficulty": "1",
+                    "pruned_height": 0,
+                    "timestamp": 0,
+                },
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/get_header_by_height"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "height": 0, "hash": vec![1u8; 32], "timestamp": 0,
+            })))
+            .mount(&server)
+            .await;
+        // A page that always has a next page: only backpressure stops the downloader.
+        let hash = format!("{}=", "A".repeat(43));
+        Mock::given(path("/sync_utxos_by_block"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "blocks": [{ "header_hash": hash, "height": 1, "outputs": [], "inputs": [], "mined_timestamp": 0 }],
+                "has_next_page": true,
+                "next_header_to_scan": "",
+            })))
+            .mount(&server)
+            .await;
+
+        let mut results = test_scanner(&server).scan_blocks(&ScanConfig::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let pages = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/sync_utxos_by_block")
+            .count();
+        // Both channels full, one page held by each task, one being fetched.
+        assert!(pages <= 2 * SCAN_CHANNEL_CAPACITY + 3, "{pages} pages fetched");
+        // The pipeline ran and filled up before it stalled.
+        assert!(pages > SCAN_CHANNEL_CAPACITY, "{pages} pages fetched");
+        let first = results.try_recv().expect("a batch is waiting");
+        assert_eq!(first.expect("the batch is valid").len(), 1);
     }
 
     #[test]
@@ -1050,6 +1184,8 @@ mod tests {
     }
 
     mod tagging {
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
         use tari_script::push_pubkey_script;
         use tari_transaction_components::{
             MicroMinotari,
@@ -1059,6 +1195,10 @@ mod tests {
             transaction_components::OutputFeatures,
         };
         use tari_utilities::ByteArray;
+        use wiremock::{
+            Mock, MockServer, Request, Respond, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
 
         use super::*;
 
@@ -1099,6 +1239,133 @@ mod tests {
                 .unwrap()
                 .expect("recovered");
             assert_eq!(scanned.account_id, 3);
+        }
+
+        /// A scanner on `server` and `count` blocks that each hold an output of its wallet.
+        fn scanner_with_wallet_blocks(
+            server: &MockServer,
+            count: u8,
+        ) -> (
+            HttpBlockchainScanner<KeyManager>,
+            Vec<(BlockScanResult, Vec<IncompleteScannedOutput>)>,
+        ) {
+            let key_manager = KeyManager::new_random().unwrap();
+            let output = create_wallet_output_with_data(
+                push_pubkey_script(&key_manager.get_spend_key().pub_key),
+                OutputFeatures::default(),
+                &TestParams::new(&key_manager),
+                MicroMinotari(10_000),
+                &key_manager,
+            )
+            .unwrap()
+            .to_transaction_output()
+            .unwrap();
+            let summary = ScanningOutputStruct::try_from(MinimalUtxoSyncInfo {
+                output_hash: output.hash().to_vec(),
+                commitment: output.commitment.to_vec(),
+                encrypted_data: output.encrypted_data.to_byte_vec(),
+                sender_offset_public_key: output.sender_offset_public_key.to_vec(),
+            })
+            .unwrap();
+            let mut scanner = test_scanner(server);
+            scanner.key_managers = vec![(1, key_manager)];
+            let wallet_output = scanner
+                .scan_for_recoverable_output(&summary)
+                .unwrap()
+                .expect("recovered");
+            let blocks = (0..count)
+                .map(|i| {
+                    let block = BlockScanResult {
+                        height: u64::from(i),
+                        block_hash: FixedHash::from([i; 32]),
+                        wallet_outputs: Vec::new(),
+                        inputs: Vec::new(),
+                        mined_timestamp: 0,
+                    };
+                    (block, vec![wallet_output.clone()])
+                })
+                .collect();
+            (scanner, blocks)
+        }
+
+        #[tokio::test]
+        async fn a_failed_block_fetch_ends_the_batch_without_waiting_for_the_others() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/get_utxos_by_block"))
+                .and(query_param("header_hash", FixedHash::from([0u8; 32]).to_hex()))
+                .respond_with(ResponseTemplate::new(500))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/get_utxos_by_block"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "header_hash": [], "height": 0, "outputs": [], "mined_timestamp": 0,
+                        }))
+                        .set_delay(Duration::from_secs(10)),
+                )
+                .mount(&server)
+                .await;
+            let (mut scanner, blocks) = scanner_with_wallet_blocks(&server, 4);
+            scanner.timeout = Duration::from_secs(30);
+
+            let started = Instant::now();
+            let result = scanner.complete_wallet_outputs(blocks).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "took {:?}",
+                started.elapsed()
+            );
+            assert!(result.is_err());
+        }
+
+        #[tokio::test]
+        async fn block_outputs_are_fetched_at_most_four_at_a_time() {
+            // Each reply is held back for `DELAY`, so requests that arrive closer together than that
+            // were in flight at the same time.
+            const DELAY: Duration = Duration::from_millis(400);
+            struct Arrivals(Arc<Mutex<Vec<Instant>>>);
+            impl Respond for Arrivals {
+                fn respond(&self, _: &Request) -> ResponseTemplate {
+                    self.0.lock().unwrap().push(Instant::now());
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "header_hash": [], "height": 0, "outputs": [], "mined_timestamp": 0,
+                        }))
+                        .set_delay(DELAY)
+                }
+            }
+            let arrivals = Arc::new(Mutex::new(Vec::new()));
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/get_utxos_by_block"))
+                .respond_with(Arrivals(arrivals.clone()))
+                .mount(&server)
+                .await;
+
+            let (scanner, blocks) = scanner_with_wallet_blocks(&server, 10);
+
+            scanner.complete_wallet_outputs(blocks).await.unwrap();
+            let mut arrivals = arrivals.lock().unwrap().clone();
+            assert_eq!(arrivals.len(), 10);
+            arrivals.sort();
+            let most_in_flight = arrivals
+                .iter()
+                .map(|start| {
+                    arrivals
+                        .iter()
+                        .filter(|a| *a >= start && **a < *start + DELAY / 2)
+                        .count()
+                })
+                .max()
+                .unwrap();
+            assert!(
+                (2..=MAX_CONCURRENT_BLOCK_FETCHES).contains(&most_in_flight),
+                "{most_in_flight} requests in flight at once"
+            );
         }
 
         #[tokio::test]
