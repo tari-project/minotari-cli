@@ -1013,9 +1013,12 @@ impl TransactionSender {
                 self.release_unclaimed_reservation(&connection, processed_transaction);
             })?;
 
-        // Extract transaction info from the signed result for building DisplayedTransaction
-        let tx_info = &signed_transaction_result.request.info;
-        let actual_fee = tx_info.fee;
+        // The prepared payload's fee is 0 for a one-sided send because the builder is set per
+        // gram; the fee the signer settled on is only in the signed kernel.
+        let actual_fee = signed_transaction_fee(
+            &signed_transaction_result.signed_transaction,
+            signed_transaction_result.request.info.fee,
+        );
         let kernel_excess = signed_transaction_result
             .signed_transaction
             .transaction
@@ -1297,6 +1300,24 @@ impl TransactionSender {
                 error!(target: "audit", error:% = e; "Failed to expire and unlock pending transaction during cleanup")
             },
         }
+    }
+}
+
+/// The fee the signer committed to `signed_transaction`.
+///
+/// A one-sided send is built with `with_fee_per_gram`, so the unsigned payload's `fee` is 0
+/// and the settled fee only lands in the kernel at signing. Falls back to `request_fee` when
+/// the kernel has no fee; a signed send should always have one.
+fn signed_transaction_fee(signed_transaction: &SignedTransaction, request_fee: MicroMinotari) -> MicroMinotari {
+    match signed_transaction.transaction.body().get_total_fee() {
+        Ok(fee) if fee > MicroMinotari::zero() => fee,
+        _ => {
+            warn!(
+                target: "audit",
+                "Signed transaction has no kernel fee; recording the prepared fee on the displayed transaction"
+            );
+            request_fee
+        },
     }
 }
 
@@ -3467,5 +3488,91 @@ mod tests {
             .expect_err("the estimate refuses it too");
         assert_eq!(pending_transaction_count(&pool), 0);
         assert_eq!(locked_output_count(&pool), 0);
+    }
+
+    fn sign_prepared(
+        sender: &TransactionSender,
+        prepared: PrepareOneSidedTransactionForSigningResult,
+    ) -> SignedOneSidedTransactionResult {
+        use tari_transaction_components::offline_signing::{
+            ConfirmationMode, PayloadKeyPolicy, PayloadSummary, present_payload_summary, sign_locked_transaction,
+        };
+
+        let summary = PayloadSummary::from_one_sided(prepared);
+        let confirmation = present_payload_summary(
+            &summary,
+            ConfirmationMode::NonInteractive,
+            &mut std::io::sink(),
+            &mut std::io::empty(),
+        )
+        .expect("summary");
+        let key_manager = sender.account.get_key_manager(&sender.password).expect("key manager");
+        sign_locked_transaction(
+            &key_manager,
+            ConsensusConstantsBuilder::new(Network::get_current()).build(),
+            Network::get_current(),
+            summary.confirm(confirmation).expect("confirm"),
+            &PayloadKeyPolicy::default(),
+        )
+        .map_err(map_change_required_error)
+        .expect("sign")
+    }
+
+    /// A one-sided send is prepared with a per-gram fee, so the unsigned payload carries fee 0
+    /// and only the signed kernel has the settled fee. The history row written at send time has
+    /// to show that fee; otherwise the row keeps 0 and folds the fee into the amount.
+    #[tokio::test]
+    async fn the_send_time_record_shows_the_fee_the_signer_settled_on() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": { "accepted": true, "rejection_reason": "None", "is_synced": true },
+                "error": null,
+                "id": "1",
+            })))
+            .mount(&server)
+            .await;
+
+        // The signer refuses outputs whose key ids are placeholders, so fund the wallet with an
+        // output the account's key manager can actually sign for.
+        let (pool, _account, _temp) = crate::transactions::burn::tests::setup_funded_account(1_000_000);
+        let mut sender = sender_for(&pool);
+        let amount = MicroMinotari(500_000);
+        let prepared = sender
+            .start_new_transaction(
+                "displayed-fee".to_string(),
+                Recipient {
+                    address: other_address(1),
+                    amount,
+                    payment_id: Some("invoice-169".to_string()),
+                },
+                300,
+            )
+            .expect("prepare");
+        assert_eq!(prepared.info.fee, MicroMinotari::zero(), "prepared fee is 0");
+
+        let signed = sign_prepared(&sender, prepared);
+        assert_eq!(signed.request.info.fee, MicroMinotari::zero());
+        let settled_fee = signed
+            .signed_transaction
+            .transaction
+            .body()
+            .get_total_fee()
+            .expect("kernel fee");
+        assert!(settled_fee > MicroMinotari::zero());
+
+        let sent = sender
+            .finalize_transaction_and_broadcast(signed, server.uri())
+            .await
+            .expect("finalize");
+        assert_eq!(
+            sent.displayed_transaction.fee.as_ref().map(|f| f.amount),
+            Some(settled_fee)
+        );
+        assert_eq!(
+            sent.displayed_transaction.amount,
+            amount + settled_fee,
+            "the debit shown keeps the fee the signer charged"
+        );
     }
 }
