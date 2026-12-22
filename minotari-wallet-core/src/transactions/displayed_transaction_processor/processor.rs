@@ -11,6 +11,7 @@ use chrono::NaiveDateTime;
 use log::{debug, warn};
 use rusqlite::Connection;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use tari_common_types::payment_reference::generate_payment_reference;
 use tari_common_types::transaction::TxId;
 use tari_common_types::types::FixedHash;
 use tari_transaction_components::MicroMinotari;
@@ -128,17 +129,18 @@ impl DisplayedTransactionProcessor {
                         .find(|tx| Self::may_be_entry_of_output(tx, output))
                 });
             if let Some(tx) = entry {
-                let mut updated = tx.clone();
-                updated.blockchain.block_height = output.height;
-                updated.blockchain.timestamp = balance_change.effective_date;
-                updated.blockchain.confirmations = self.current_tip_height.saturating_sub(output.height);
-
-                // Update status based on confirmations
-                if updated.blockchain.confirmations >= self.req_confirmations {
-                    updated.status = TransactionDisplayStatus::Confirmed;
-                } else {
-                    updated.status = TransactionDisplayStatus::Unconfirmed;
+                let mut updated = updated_transactions.remove(&tx.id).unwrap_or_else(|| tx.clone());
+                let hash = output.output.output_hash();
+                for tx_output in updated.details.outputs.iter_mut().filter(|o| o.hash == hash) {
+                    tx_output.mined_in_block_height = output.height;
+                    tx_output.mined_in_block_hash = output.mined_in_block_hash;
                 }
+                self.apply_mined(
+                    &mut updated,
+                    output.height,
+                    output.mined_in_block_hash,
+                    balance_change.effective_date,
+                );
                 let _unused = updated_transactions.insert(tx.id, updated);
                 continue;
             }
@@ -155,17 +157,18 @@ impl DisplayedTransactionProcessor {
                         .find(|tx| Self::may_be_entry_of_input(tx, output, removed_rows))
                 });
             if let Some(tx) = entry {
-                let mut updated = tx.clone();
-                updated.blockchain.block_height = output.mined_in_block_height;
-                updated.blockchain.timestamp = balance_change.effective_date;
-                updated.blockchain.confirmations = self.current_tip_height.saturating_sub(output.mined_in_block_height);
-
-                // Update status based on confirmations
-                if updated.blockchain.confirmations >= self.req_confirmations {
-                    updated.status = TransactionDisplayStatus::Confirmed;
-                } else {
-                    updated.status = TransactionDisplayStatus::Unconfirmed;
+                let mut updated = updated_transactions.remove(&tx.id).unwrap_or_else(|| tx.clone());
+                let hash = output.output.output_hash();
+                for tx_input in updated.details.inputs.iter_mut().filter(|i| i.output_hash == hash) {
+                    tx_input.mined_in_block_hash = output.mined_in_block;
+                    tx_input.matched_output_id = output.output_id;
                 }
+                self.apply_mined(
+                    &mut updated,
+                    output.mined_in_block_height,
+                    output.mined_in_block,
+                    balance_change.effective_date,
+                );
                 let _unused = updated_transactions.insert(tx.id, updated);
                 continue;
             }
@@ -182,15 +185,12 @@ impl DisplayedTransactionProcessor {
                 new_burns.push((*mined_at, output.clone()));
                 continue;
             };
-            let mut updated = tx.clone();
-            updated.blockchain.block_height = output.height;
-            updated.blockchain.timestamp = *mined_at;
-            updated.blockchain.confirmations = self.current_tip_height.saturating_sub(output.height);
-            if updated.blockchain.confirmations >= self.req_confirmations {
-                updated.status = TransactionDisplayStatus::Confirmed;
-            } else {
-                updated.status = TransactionDisplayStatus::Unconfirmed;
+            let mut updated = updated_transactions.remove(&tx.id).unwrap_or_else(|| tx.clone());
+            for tx_output in updated.details.outputs.iter_mut().filter(|o| o.hash == hash) {
+                tx_output.mined_in_block_height = output.height;
+                tx_output.mined_in_block_hash = output.mined_in_block_hash;
             }
+            self.apply_mined(&mut updated, output.height, output.mined_in_block_hash, *mined_at);
             let _unused = updated_transactions.insert(tx.id, updated);
         }
         new_debit.sort_by_key(|a| a.1.output.value());
@@ -433,7 +433,7 @@ impl DisplayedTransactionProcessor {
             let (balance_change, output) = outputs
                 .get(output_index)
                 .ok_or(ProcessorError::MissingError("Output index out of bounds".to_string()))?;
-            let (sender, amount, tx_type, _one_sided) = output
+            let (recipient, amount, tx_type, _one_sided) = output
                 .output
                 .payment_id()
                 .get_transaction_info_details()
@@ -454,7 +454,6 @@ impl DisplayedTransactionProcessor {
             let sent = output.output.payment_id().get_sent_hashes().unwrap_or_default();
             let (initial_status, initial_confirmations) =
                 self.calculate_status_and_confirmations(output.height, output.output.max_lock_height());
-            let mut other_party = output.output.payment_id().claimed_sender_address();
             let id = output.tx_id;
             let memo = MemoInfo::from_output(&output.output);
             let mut tx_outputs = vec![TransactionOutput {
@@ -464,7 +463,7 @@ impl DisplayedTransactionProcessor {
                 mined_in_block_height: output.height,
                 mined_in_block_hash: output.mined_in_block_hash,
                 output_type: OutputType::Standard,
-                is_change: false,
+                is_change: true,
             }];
             let is_burn = tx_type == TxType::Burn;
             if is_burn && let Some(burn) = Self::take_paired_burn_output(burn_outputs, amount, &sent) {
@@ -497,9 +496,8 @@ impl DisplayedTransactionProcessor {
                 .sent_output_hashes(sent)
                 .inputs(tx_inputs)
                 .credits_and_debits(balance_change.balance_credit, debit_value)
-                .counterparty(other_party)
+                .counterparty(Some(recipient))
                 .build(id)?;
-            other_party = Some(sender);
             result.push(tx);
         }
         // these should be desc order, so lets pop them to remove them
@@ -879,6 +877,21 @@ impl DisplayedTransactionProcessor {
             new_transactions.append(&mut new_tx);
         }
         Ok((updated_transactions, new_transactions))
+    }
+
+    fn apply_mined(&self, tx: &mut DisplayedTransaction, height: u64, block_hash: FixedHash, timestamp: NaiveDateTime) {
+        let (status, confirmations) = self.calculate_status_and_confirmations(height, tx.lock_height);
+        tx.status = status;
+        tx.blockchain.block_height = height;
+        tx.blockchain.block_hash = block_hash;
+        tx.blockchain.timestamp = timestamp;
+        tx.blockchain.confirmations = confirmations;
+        tx.details.sent_payrefs = tx
+            .details
+            .sent_output_hashes
+            .iter()
+            .map(|hash| generate_payment_reference(&block_hash, hash))
+            .collect();
     }
 
     fn calculate_status_and_confirmations(
@@ -2361,6 +2374,93 @@ mod tests {
             .unwrap();
         // The unmatchable output and the leftover input each become their own transaction.
         assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn test_pending_send_takes_block_hash_payrefs_and_lock_status_when_mined() {
+        let processor = DisplayedTransactionProcessor::new(100, 3);
+        let block_hash = mock_fixed_hash(0x42);
+        let sent_hash = mock_fixed_hash(0x33);
+
+        let mut change = mock_detected_output(200, 0x11, 50);
+        change.mined_in_block_hash = block_hash;
+        let change_hash = change.output.output_hash();
+
+        let mut spent = mock_spent_input(1000, 0x22);
+        spent.mined_in_block = block_hash;
+        spent.mined_in_block_height = 50;
+        spent.output_id = 77;
+        let input_hash = spent.output.output_hash();
+
+        let pending = DisplayedTransactionBuilder::new()
+            .account_id(1)
+            .source(TransactionSource::OneSided)
+            .status(TransactionDisplayStatus::Pending)
+            .lock_height(150)
+            .credits_and_debits(MicroMinotari::from(200), MicroMinotari::from(1000))
+            .blockchain_info(0, FixedHash::zero(), mock_timestamp(), 0)
+            .inputs(vec![TransactionInput {
+                output_hash: input_hash,
+                amount: MicroMinotari::from(1000),
+                mined_in_block_hash: FixedHash::zero(),
+                matched_output_id: 0,
+            }])
+            .outputs(vec![TransactionOutput {
+                hash: change_hash,
+                amount: MicroMinotari::from(200),
+                status: OutputStatus::Unspent,
+                mined_in_block_height: 0,
+                mined_in_block_hash: FixedHash::zero(),
+                output_type: OutputType::Standard,
+                is_change: true,
+            }])
+            .sent_output_hashes(vec![sent_hash])
+            .build(1u64.into())
+            .unwrap();
+        assert!(
+            pending.details.sent_payrefs.is_empty(),
+            "an unmined send must not get payrefs from a zero block hash"
+        );
+
+        let mut accumulator = BlockEventAccumulator::new(1, 50, block_hash.to_vec());
+        accumulator.add_credit_change(create_credit_balance_change(1, 200, 50), change);
+        accumulator.add_debit_change(create_debit_balance_change(1, 1000, 50), spent);
+
+        let (updated, new) = processor
+            .create_new_updated_display_transactions(&accumulator, &[pending])
+            .unwrap();
+        assert!(new.is_empty());
+        assert_eq!(updated.len(), 1);
+        let tx = &updated[0];
+        assert_eq!(tx.blockchain.block_height, 50);
+        assert_eq!(tx.blockchain.block_hash, block_hash);
+        assert_eq!(tx.status, TransactionDisplayStatus::Locked);
+        assert_eq!(
+            tx.details.sent_payrefs,
+            vec![generate_payment_reference(&block_hash, &sent_hash)]
+        );
+        assert_eq!(tx.details.outputs[0].mined_in_block_height, 50);
+        assert_eq!(tx.details.outputs[0].mined_in_block_hash, block_hash);
+        assert_eq!(tx.details.inputs[0].mined_in_block_hash, block_hash);
+        assert_eq!(tx.details.inputs[0].matched_output_id, 77);
+    }
+
+    #[test]
+    fn test_search_inputs_uses_memo_recipient_as_counterparty_and_marks_change() {
+        let processor = DisplayedTransactionProcessor::new(100, 3);
+        let accumulator = BlockEventAccumulator::new(1, 50, vec![0xAB; 32]);
+        let inputs = vec![(create_debit_balance_change(1, 1225, 50), mock_spent_input(1225, 1))];
+        let outputs = vec![(
+            create_credit_balance_change(1, 200, 50),
+            mock_output_claiming(200, 1000, 25, 2, 50),
+        )];
+
+        let result = processor
+            .search_inputs(inputs, outputs, &mut Vec::new(), &accumulator)
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].counterparty.is_some());
+        assert!(result[0].details.outputs[0].is_change);
     }
 
     #[test]

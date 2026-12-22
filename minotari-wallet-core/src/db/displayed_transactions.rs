@@ -96,6 +96,8 @@ pub fn insert_displayed_transaction(conn: &Connection, transaction: &DisplayedTr
         )
         ON CONFLICT(id) DO UPDATE SET
             status = excluded.status,
+            block_height = excluded.block_height,
+            timestamp = excluded.timestamp,
             transaction_json = excluded.transaction_json,
             payref = excluded.payref,
             updated_at = excluded.updated_at
@@ -475,6 +477,20 @@ pub fn update_displayed_transaction_confirmations(
     Ok(rows_affected > 0)
 }
 
+fn clear_mined_data(tx: &mut DisplayedTransaction) {
+    tx.blockchain.block_height = 0;
+    tx.blockchain.confirmations = 0;
+    tx.blockchain.block_hash = FixedHash::zero();
+    tx.details.sent_payrefs.clear();
+    for output in &mut tx.details.outputs {
+        output.mined_in_block_height = 0;
+        output.mined_in_block_hash = FixedHash::zero();
+    }
+    for input in &mut tx.details.inputs {
+        input.mined_in_block_hash = FixedHash::zero();
+    }
+}
+
 pub fn mark_displayed_transaction_rejected(
     conn: &Connection,
     tx_id: TxId,
@@ -500,12 +516,13 @@ pub fn mark_displayed_transaction_rejected(
     let mut tx: DisplayedTransaction = serde_json::from_str(&json)?;
 
     tx.status = TransactionDisplayStatus::Rejected;
+    clear_mined_data(&mut tx);
     let updated_json = serialize_tx(&tx)?;
 
     conn.execute(
         r#"
         UPDATE displayed_transactions
-        SET status = :status, transaction_json = :json, updated_at = :now
+        SET status = :status, block_height = 0, payref = NULL, transaction_json = :json, updated_at = :now
         WHERE id = :id
         "#,
         named_params! {
@@ -566,14 +583,12 @@ pub fn reset_displayed_transaction_to_pending(
 
     let mut tx: DisplayedTransaction = serde_json::from_str(&json)?;
     tx.status = TransactionDisplayStatus::Pending;
-    tx.blockchain.block_height = 0;
-    tx.blockchain.confirmations = 0;
-    tx.blockchain.block_hash = FixedHash::zero();
+    clear_mined_data(&mut tx);
 
     conn.execute(
         r#"
         UPDATE displayed_transactions
-        SET status = :status, block_height = 0, transaction_json = :json, updated_at = :now
+        SET status = :status, block_height = 0, payref = NULL, transaction_json = :json, updated_at = :now
         WHERE id = :id
         "#,
         named_params! {
@@ -703,10 +718,15 @@ pub fn get_displayed_transactions_by_payref(
 mod tests {
     use super::*;
     use crate::db::{create_account, get_account_by_name, init_db};
-    use crate::transactions::{BlockchainInfo, TransactionDetails, TransactionDirection, TransactionSource};
+    use crate::models::OutputStatus;
+    use crate::transactions::{
+        BlockchainInfo, TransactionDetails, TransactionDirection, TransactionInput, TransactionOutput,
+        TransactionSource,
+    };
     use tari_common_types::seeds::cipher_seed::CipherSeed;
     use tari_transaction_components::MicroMinotari;
     use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+    use tari_transaction_components::transaction_components::OutputType;
     use tempfile::tempdir;
 
     fn create_test_account(conn: &Connection) -> i64 {
@@ -778,5 +798,116 @@ mod tests {
         let found = get_displayed_transactions_by_payref(&conn, account_id, &target).expect("query");
         assert_eq!(found.len(), 1, "the literal payref must still match its transaction");
         assert_eq!(found.first().expect("one match").id, TxId::from(1_u64));
+    }
+
+    /// `transaction_with_payref` mined at `height`, with an output and an input that point at that block.
+    fn mined_transaction(account_id: Id, id: u64, payref_byte: u8, height: u64) -> DisplayedTransaction {
+        let block = FixedHash::from([0x11; 32]);
+        let mut tx = transaction_with_payref(account_id, id, payref_byte);
+        tx.blockchain.block_height = height;
+        tx.blockchain.block_hash = block;
+        tx.details.outputs = vec![TransactionOutput {
+            hash: FixedHash::from([0x22; 32]),
+            amount: MicroMinotari::from(200),
+            status: OutputStatus::Unspent,
+            mined_in_block_height: height,
+            mined_in_block_hash: block,
+            output_type: OutputType::Standard,
+            is_change: true,
+        }];
+        tx.details.inputs = vec![TransactionInput {
+            output_hash: FixedHash::from([0x33; 32]),
+            amount: MicroMinotari::from(1_000),
+            mined_in_block_hash: block,
+            matched_output_id: 1,
+        }];
+        tx
+    }
+
+    fn assert_mined_data_cleared(tx: &DisplayedTransaction) {
+        assert_eq!(tx.blockchain.block_height, 0);
+        assert_eq!(tx.blockchain.block_hash, FixedHash::zero());
+        assert!(tx.details.sent_payrefs.is_empty());
+        assert!(
+            tx.details
+                .outputs
+                .iter()
+                .all(|o| o.mined_in_block_height == 0 && o.mined_in_block_hash == FixedHash::zero())
+        );
+        assert!(
+            tx.details
+                .inputs
+                .iter()
+                .all(|i| i.mined_in_block_hash == FixedHash::zero())
+        );
+    }
+
+    #[test]
+    fn reset_to_pending_clears_payrefs_and_upsert_updates_block_height() {
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("reset_payref.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let account_id = create_test_account(&conn);
+
+        let mut tx = mined_transaction(account_id, 99, 0xCC, 42);
+        insert_displayed_transaction(&conn, &tx).expect("insert");
+        let target = "cc".repeat(32);
+        assert_eq!(
+            get_displayed_transactions_by_payref(&conn, account_id, &target)
+                .expect("query")
+                .len(),
+            1
+        );
+
+        let reset = reset_displayed_transaction_to_pending(&conn, TxId::from(99_u64))
+            .expect("reset")
+            .expect("exists");
+        assert_eq!(reset.status, TransactionDisplayStatus::Pending);
+        assert_mined_data_cleared(&reset);
+        let stored = get_displayed_transaction_by_id(&conn, &TxId::from(99_u64).to_string())
+            .expect("get")
+            .expect("exists");
+        assert_mined_data_cleared(&stored);
+        assert!(
+            get_displayed_transactions_by_payref(&conn, account_id, &target)
+                .expect("query")
+                .is_empty(),
+            "resetting to pending must clear the payref column"
+        );
+
+        tx.blockchain.block_height = 84;
+        insert_displayed_transaction(&conn, &tx).expect("upsert");
+        let by_height = get_displayed_transactions_from_height(&conn, account_id, 84).expect("by height");
+        assert_eq!(by_height.len(), 1);
+    }
+
+    #[test]
+    fn rejecting_clears_payrefs_and_mined_data() {
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("reject_payref.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let account_id = create_test_account(&conn);
+
+        insert_displayed_transaction(&conn, &mined_transaction(account_id, 7, 0xDD, 42)).expect("insert");
+        let rejected = mark_displayed_transaction_rejected(&conn, TxId::from(7_u64))
+            .expect("reject")
+            .expect("exists");
+        assert_eq!(rejected.status, TransactionDisplayStatus::Rejected);
+        assert_mined_data_cleared(&rejected);
+        let stored = get_displayed_transaction_by_id(&conn, &TxId::from(7_u64).to_string())
+            .expect("get")
+            .expect("exists");
+        assert_mined_data_cleared(&stored);
+        assert!(
+            get_displayed_transactions_by_payref(&conn, account_id, &"dd".repeat(32))
+                .expect("query")
+                .is_empty(),
+            "a rejected send must not be found by a payref"
+        );
+        assert!(
+            get_displayed_transactions_from_height(&conn, account_id, 1)
+                .expect("by height")
+                .is_empty()
+        );
     }
 }
