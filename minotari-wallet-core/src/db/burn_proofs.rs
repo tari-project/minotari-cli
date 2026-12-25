@@ -60,12 +60,25 @@ pub fn insert_burn_proof(conn: &Connection, proof: &NewBurnProof) -> WalletDbRes
         "DB: Inserting burn proof"
     );
 
-    #[allow(clippy::cast_possible_wrap)]
-    let value = proof.value as i64;
-    #[allow(clippy::cast_possible_wrap)]
-    let kernel_fee = proof.kernel_fee as i64;
-    #[allow(clippy::cast_possible_wrap)]
-    let kernel_lock_height = proof.kernel_lock_height as i64;
+    if proof.claim_public_key.len() != 64 || !proof.claim_public_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WalletDbError::InvalidInput(
+            "Burn proof claim_public_key must be 64 ASCII hex characters".to_string(),
+        ));
+    }
+    if proof.commitment.len() != 32 {
+        return Err(WalletDbError::InvalidInput(format!(
+            "Burn proof commitment must be 32 bytes, got {}",
+            proof.commitment.len()
+        )));
+    }
+
+    let claim_public_key = proof.claim_public_key.to_ascii_lowercase();
+    let value = i64::try_from(proof.value)
+        .map_err(|_| WalletDbError::InvalidInput("Burn proof value exceeds SQLite range".to_string()))?;
+    let kernel_fee = i64::try_from(proof.kernel_fee)
+        .map_err(|_| WalletDbError::InvalidInput("Burn proof kernel_fee exceeds SQLite range".to_string()))?;
+    let kernel_lock_height = i64::try_from(proof.kernel_lock_height)
+        .map_err(|_| WalletDbError::InvalidInput("Burn proof kernel_lock_height exceeds SQLite range".to_string()))?;
 
     conn.execute(
         r#"
@@ -88,7 +101,7 @@ pub fn insert_burn_proof(conn: &Connection, proof: &NewBurnProof) -> WalletDbRes
             ":account_id": proof.account_id,
             ":output_hash": proof.output_hash.as_slice(),
             ":commitment": &proof.commitment,
-            ":claim_public_key": &proof.claim_public_key,
+            ":claim_public_key": &claim_public_key,
             ":ownership_proof_nonce": &proof.ownership_proof_nonce,
             ":ownership_proof_sig": &proof.ownership_proof_sig,
             ":kernel_excess": &proof.kernel_excess,
@@ -171,20 +184,30 @@ pub fn reset_completed_burn_proof_for_missing_file(conn: &Connection, id: i64) -
     Ok(updated == 1)
 }
 
-/// Remembers which scanned block a pending proof needs. The scanner keeps that
-/// block hash across pruning so a later rescan can verify an old proof.
-pub fn remember_pending_burn_proof_height(conn: &Connection, id: i64, mined_height: u64) -> WalletDbResult<()> {
+/// Remembers which scanned block a pending proof needs, only if the account's
+/// rollback generation has not advanced since the worker read it.
+pub fn remember_pending_burn_proof_height(
+    conn: &Connection,
+    id: i64,
+    mined_height: u64,
+    expected_generation: i64,
+) -> WalletDbResult<bool> {
     let mined_height = i64::try_from(mined_height)
         .map_err(|_| WalletDbError::InvalidInput("Burn proof height exceeds SQLite range".to_string()))?;
-    conn.execute(
-        "UPDATE burn_proofs SET mined_height = :height WHERE id = :id AND status = :pending",
+    let updated = conn.execute(
+        "UPDATE burn_proofs SET mined_height = :height, updated_at = CURRENT_TIMESTAMP \
+         WHERE id = :id AND status = :pending AND EXISTS ( \
+           SELECT 1 FROM accounts a WHERE a.id = burn_proofs.account_id \
+             AND a.burn_proof_reorg_generation = :generation \
+         )",
         named_params! {
             ":height": mined_height,
             ":id": id,
             ":pending": BURN_PROOF_STATUS_PENDING_MERKLE,
+            ":generation": expected_generation,
         },
     )?;
-    Ok(())
+    Ok(updated == 1)
 }
 
 /// Confirms that a just-published file still belongs to the accepted chain.
@@ -219,7 +242,13 @@ pub fn burn_proof_scan_state(conn: &Connection, account_id: i64) -> WalletDbResu
         named_params! { ":account_id": account_id },
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok((generation, scanned_height.map(|height| height as u64)))
+    let scanned_height = scanned_height
+        .map(|height| {
+            u64::try_from(height)
+                .map_err(|_| WalletDbError::Unexpected(format!("Negative scanned block height: {height}")))
+        })
+        .transpose()?;
+    Ok((generation, scanned_height))
 }
 
 pub fn advance_burn_proof_reorg_generation(conn: &Connection, account_id: i64) -> WalletDbResult<()> {
@@ -234,8 +263,8 @@ pub fn advance_burn_proof_reorg_generation(conn: &Connection, account_id: i64) -
 pub fn mark_burn_proof_complete(conn: &Connection, id: i64, mined_height: u64) -> WalletDbResult<()> {
     info!(target: "audit", burn_proof_id = id, height = mined_height; "DB: Marking burn proof complete");
 
-    #[allow(clippy::cast_possible_wrap)]
-    let mined_height = mined_height as i64;
+    let mined_height = i64::try_from(mined_height)
+        .map_err(|_| WalletDbError::InvalidInput("Burn proof height exceeds SQLite range".to_string()))?;
     conn.execute(
         r#"
         UPDATE burn_proofs
@@ -285,11 +314,12 @@ pub fn mark_burn_proof_complete_if_current(
 }
 
 /// Puts back to pending every complete burn proof of `account_id` taken from a block at or above `height`, which a
-/// reorg has rolled back. The worker fetches them again (and rewrites their files) from the new chain. Returns how
-/// many were reset.
+/// reorg has rolled back, and clears remembered heights at or above `height` on still-pending proofs.
+/// The worker fetches them again (and rewrites their files) from the new chain. Returns how
+/// many complete proofs were reset.
 pub fn reset_burn_proofs_from_height(conn: &Connection, account_id: i64, height: u64) -> WalletDbResult<usize> {
-    #[allow(clippy::cast_possible_wrap)]
-    let height = height as i64;
+    let height = i64::try_from(height)
+        .map_err(|_| WalletDbError::InvalidInput("Rollback height exceeds SQLite range".to_string()))?;
     let reset = conn.execute(
         r#"
         UPDATE burn_proofs
@@ -300,6 +330,19 @@ pub fn reset_burn_proofs_from_height(conn: &Connection, account_id: i64, height:
         named_params! {
             ":pending": BURN_PROOF_STATUS_PENDING_MERKLE,
             ":complete": BURN_PROOF_STATUS_COMPLETE,
+            ":account_id": account_id,
+            ":height": height,
+        },
+    )?;
+    conn.execute(
+        r#"
+        UPDATE burn_proofs
+        SET mined_height = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE account_id = :account_id AND status = :pending
+          AND mined_height >= :height
+        "#,
+        named_params! {
+            ":pending": BURN_PROOF_STATUS_PENDING_MERKLE,
             ":account_id": account_id,
             ":height": height,
         },
@@ -472,5 +515,96 @@ mod tests {
         let (new_generation, _) = burn_proof_scan_state(&conn, account_id).unwrap();
         assert_ne!(new_generation, generation);
         assert!(mark_burn_proof_complete_if_current(&conn, proof_id, 100, &[1u8; 32], new_generation).unwrap());
+    }
+
+    #[test]
+    fn a_reorg_clears_remembered_mined_height_on_pending_proofs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = init_db(dir.path().join("burn.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+        create_account(&conn, "default", &wallet, "password").unwrap();
+        let account_id = get_account_by_name(&conn, "default").unwrap().unwrap().id;
+
+        let shallow_pending = insert_burn_proof(&conn, &new_proof(account_id, 9)).unwrap();
+        let (generation, _) = burn_proof_scan_state(&conn, account_id).unwrap();
+        assert!(remember_pending_burn_proof_height(&conn, shallow_pending, 101, generation).unwrap());
+        insert_scanned_tip_block(&conn, account_id, 101, &[9u8; 32]).unwrap();
+
+        assert_eq!(reset_burn_proofs_from_height(&conn, account_id, 100).unwrap(), 0);
+        advance_burn_proof_reorg_generation(&conn, account_id).unwrap();
+        assert!(
+            !remember_pending_burn_proof_height(&conn, shallow_pending, 101, generation).unwrap(),
+            "stale pre-reorg generation must not write orphaned mined_height back onto pending proof"
+        );
+        let retained_height: Option<i64> = conn
+            .query_row(
+                "SELECT mined_height FROM burn_proofs WHERE id = ?1",
+                [shallow_pending],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            retained_height, None,
+            "reorg must clear remembered mined_height on pending proofs at or above rollback height"
+        );
+
+        // Once rolled back, a replacement block at height 101 is no longer pinned against pruning.
+        insert_scanned_tip_block(&conn, account_id, 101, &[0xAA; 32]).unwrap();
+        prune_scanned_tip_blocks(&conn, account_id, 1_105).unwrap();
+        assert_eq!(
+            get_scanned_tip_block_hash_at_height(&conn, account_id, 101).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_burn_proof_validates_and_canonicalizes_claim_key_commitment_and_amounts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = init_db(dir.path().join("burn.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+        create_account(&conn, "default", &wallet, "password").unwrap();
+        let account_id = get_account_by_name(&conn, "default").unwrap().unwrap().id;
+
+        let mut traversal = new_proof(account_id, 10);
+        traversal.claim_public_key = "../escape".to_string();
+        assert!(
+            matches!(
+                insert_burn_proof(&conn, &traversal),
+                Err(WalletDbError::InvalidInput(_))
+            ),
+            "traversal claim_public_key must be rejected"
+        );
+
+        let mut short_commitment = new_proof(account_id, 11);
+        short_commitment.commitment = vec![1u8; 31];
+        assert!(
+            matches!(
+                insert_burn_proof(&conn, &short_commitment),
+                Err(WalletDbError::InvalidInput(_))
+            ),
+            "non-32-byte commitment must be rejected"
+        );
+
+        let mut huge_value = new_proof(account_id, 12);
+        huge_value.value = u64::MAX;
+        assert!(
+            matches!(
+                insert_burn_proof(&conn, &huge_value),
+                Err(WalletDbError::InvalidInput(_))
+            ),
+            "value exceeding SQLite i64::MAX must not wrap negative"
+        );
+
+        let mut uppercase = new_proof(account_id, 13);
+        uppercase.claim_public_key = "AB".repeat(32);
+        let id = insert_burn_proof(&conn, &uppercase).expect("uppercase hex claim key is accepted");
+        let stored_key: String = conn
+            .query_row("SELECT claim_public_key FROM burn_proofs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored_key, "ab".repeat(32));
     }
 }
